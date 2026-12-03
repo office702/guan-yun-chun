@@ -3,7 +3,7 @@
 生产环境（[`docker-compose.production.yml`](../docker-compose.production.yml)）采用**计算与存储分离**架构：
 - **计算与入口层（ECS）**：私有 Compose 网络内仅运行 `backend`（FastAPI）、`frontend`（Next.js）和 `proxy`（Nginx）。Compose 内的 Nginx 默认绑定宿主机回环地址 `127.0.0.1:8080`（可用 `APP_PROXY_PORT` 调整），`backend`（8000）与 `frontend`（3000）不暴露宿主机端口。
 - **关系型数据库层（阿里云 RDS PostgreSQL）**：不再启动本地数据库容器，后端通过内网直连阿里云 RDS，启动时自动执行 Alembic 数据库迁移与基础字典初始化。
-- **原文件归档层（阿里云 OSS）**：管理员在工作台上传 ABC Excel 时，原始 `.xlsx` / `.xls` 文件即刻归档至阿里云私有 OSS Bucket，并在导入预览与导入历史页支持通过短效签名链接下载原文件。
+- ABC Excel 的上传和确认任务保存在 PostgreSQL，由后端后台处理。启用阿里云 OSS 时，后台在生成预览前将原始 `.xlsx` / `.xls` 文件归档至私有 Bucket。预览任务结束后会清除数据库暂存的原文件字节，可在导入预览与历史页使用短效签名链接下载已归档的原文件。
 
 ---
 

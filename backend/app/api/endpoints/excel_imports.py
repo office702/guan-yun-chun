@@ -1,24 +1,22 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import desc, or_, select
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from sqlalchemy import desc, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from ...core.config import settings
 from ...db.session import get_db
 from ...integrations.excel_import.service import (
     bind_unmatched,
-    confirm_import,
     ignore_unmatched_group,
-    preview_import,
     serialize_batch,
     serialize_unmatched_groups,
 )
+from ...integrations.excel_import.worker import CONFIRM_PENDING, PENDING_STATUSES, PREVIEW_PENDING
 from ...integrations.oss import (
     OssStorageError,
     compute_sha256,
     generate_excel_download_url,
-    upload_excel_to_oss,
 )
 from ...models import Customer, ExcelImportBatch, ExcelImportUnmatchedRecord, User
 from ...schemas import ExcelImportBindRequest, ExcelImportIgnoreRequest
@@ -28,68 +26,61 @@ from ..deps import require_admin
 router = APIRouter(prefix="/excel-imports", tags=["ABC Excel 导入"])
 
 
-def _validate_upload(upload: UploadFile, content: bytes) -> None:
-    file_name = upload.filename or ""
-    if file_name.lower().rsplit(".", 1)[-1] not in {"xlsx", "xls"}:
-        raise HTTPException(status_code=400, detail="只支持 .xlsx 或 .xls 文件")
-    max_bytes = settings.excel_max_file_size_mb * 1024 * 1024
-    if len(content) > max_bytes:
-        raise HTTPException(status_code=413, detail=f"文件过大，不能超过 {settings.excel_max_file_size_mb}MB")
-
-
-@router.post("/abc/preview")
-async def preview_abc_excel(
+@router.post("/abc/preview", status_code=202)
+def preview_abc_excel(
     upload: UploadFile = File(...),
     db: Session = Depends(get_db),
     operator: User = Depends(require_admin),
 ):
-    content = await upload.read()
-    _validate_upload(upload, content)
     file_name = upload.filename or "abc.xlsx"
-    try:
-        oss_result = upload_excel_to_oss(content, file_name)
-    except OssStorageError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not file_name.lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=400, detail="只支持 .xlsx 或 .xls 文件")
+    if len(file_name) > 255:
+        raise HTTPException(status_code=400, detail="Excel 文件名过长")
+    max_bytes = settings.excel_max_file_size_mb * 1024 * 1024
+    if upload.size is not None and upload.size > max_bytes:
+        raise HTTPException(status_code=413, detail=f"文件过大，不能超过 {settings.excel_max_file_size_mb}MB")
+    content = upload.file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"文件过大，不能超过 {settings.excel_max_file_size_mb}MB")
+    if not content:
+        raise HTTPException(status_code=400, detail="上传文件为空")
 
-    try:
-        batch = preview_import(
-            db,
-            file_name,
-            content,
-            operator.id,
-            settings.excel_max_rows,
-            oss_bucket=oss_result.bucket if oss_result else None,
-            oss_object_key=oss_result.object_key if oss_result else None,
-            file_sha256=oss_result.sha256 if oss_result else compute_sha256(content),
-            file_size_bytes=len(content),
-        )
-        db.commit()
-    except ValueError as exc:
-        db.rollback()
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception:
-        db.rollback()
-        raise
-    db.refresh(batch)
-    return serialize_batch(batch, include_preview=True)
+    batch = ExcelImportBatch(
+        file_name=file_name,
+        uploaded_by_id=operator.id,
+        file_sha256=compute_sha256(content),
+        file_size_bytes=len(content),
+        status=PREVIEW_PENDING,
+        upload_content=content,
+    )
+    db.add(batch)
+    db.flush()
+    result = serialize_batch(batch)
+    db.commit()
+    return result
 
 
-@router.post("/abc/{batch_id}/confirm")
-def confirm_abc_excel(batch_id: int, db: Session = Depends(get_db), operator: User = Depends(require_admin)):
+@router.post("/abc/{batch_id}/confirm", status_code=202)
+def confirm_abc_excel(batch_id: int, response: Response, db: Session = Depends(get_db), operator: User = Depends(require_admin)):
     batch = db.get(ExcelImportBatch, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="导入批次不存在")
-    try:
-        confirm_import(db, batch, operator.id)
+    if batch.status == "preview":
+        db.execute(
+            update(ExcelImportBatch)
+            .where(ExcelImportBatch.id == batch_id, ExcelImportBatch.status == "preview")
+            .values(status=CONFIRM_PENDING, confirmed_by_id=operator.id, error_message=None)
+        )
+        db.refresh(batch)
+    if batch.status == CONFIRM_PENDING:
+        result = serialize_batch(batch)
         db.commit()
-    except ValueError as exc:
-        db.rollback()
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except Exception:
-        db.rollback()
-        raise
-    db.refresh(batch)
-    return serialize_batch(batch, include_preview=False)
+        return result
+    if batch.confirmed_at is not None:
+        response.status_code = 200
+        return serialize_batch(batch)
+    raise HTTPException(status_code=409, detail="该 Excel 批次尚未完成预览，无法确认导入")
 
 
 @router.get("/abc/history")
@@ -192,4 +183,4 @@ def get_import_batch(batch_id: int, db: Session = Depends(get_db), operator: Use
     batch = db.get(ExcelImportBatch, batch_id)
     if not batch:
         raise HTTPException(status_code=404, detail="导入批次不存在")
-    return serialize_batch(batch, include_preview=True)
+    return serialize_batch(batch, include_preview=batch.status not in PENDING_STATUSES)

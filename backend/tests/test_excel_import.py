@@ -9,29 +9,34 @@ import unittest
 from datetime import datetime
 from decimal import Decimal
 from io import BytesIO
+from unittest.mock import patch
 from uuid import uuid4
 
+from fastapi import Response, UploadFile
 from openpyxl import Workbook
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
-from app.api.endpoints.excel_imports import unmatched_records
-from app.db.session import SessionLocal
-from app.integrations.excel_import.parser import parse_excel
+from app.api.endpoints.excel_imports import confirm_abc_excel, get_import_batch, preview_abc_excel, unmatched_records
+from app.db.session import SessionLocal, engine
+from app.integrations.excel_import.parser import ExcelParseError, parse_excel
 from app.integrations.excel_import.service import confirm_import, link_pending_external_customer, preview_import
-from app.models import Customer, CustomerPoolMatchHistory, ExcelImportUnmatchedRecord, IntegrationLog, Order, OrderItem, User
+from app.integrations.excel_import.worker import process_next_excel_import
+from app.integrations.oss import OssUploadResult
+from app.models import Customer, CustomerPoolMatchHistory, ExcelImportBatch, ExcelImportUnmatchedRecord, IntegrationLog, Order, OrderItem, User
 from app.services.consumption import calculate_customer_consumption_summary
 
 
-def workbook_bytes(external_customer_id: str, phone: str, transaction_id: str, mismatch: bool = False) -> bytes:
+def workbook_bytes(external_customer_id: str, phone: str, transaction_id: str, mismatch: bool = False, *, name: str = "Excel测试客户") -> bytes:
     workbook = Workbook()
     流水 = workbook.active
     流水.title = "流水"
     流水.append(["患者档案号", "患者姓名", "手机号", "收费单号", "收费时间", "支付方式", "实收", "基金支付总额", "非基金支付总额", "一级分类", "项目名称"])
-    流水.append([external_customer_id, "Excel测试客户", phone, transaction_id, datetime(2026, 8, 26, 10, 0), "微信支付", 1500, 700, 200 if mismatch else 800, "问诊", "综合服务"])
+    流水.append([external_customer_id, name, phone, transaction_id, datetime(2026, 8, 26, 10, 0), "微信支付", 1500, 700, 200 if mismatch else 800, "问诊", "综合服务"])
     明细 = workbook.create_sheet("明细")
     明细.append(["患者档案号", "患者姓名", "手机号", "收费单号", "收费时间", "项目名称", "明细金额", "一级分类"])
-    明细.append([external_customer_id, "Excel测试客户", phone, transaction_id, datetime(2026, 8, 26, 10, 0), "项目一", 1000, "问诊"])
-    明细.append([external_customer_id, "Excel测试客户", phone, transaction_id, datetime(2026, 8, 26, 10, 0), "项目二", 500, "问诊"])
+    明细.append([external_customer_id, name, phone, transaction_id, datetime(2026, 8, 26, 10, 0), "项目一", 1000, "问诊"])
+    明细.append([external_customer_id, name, phone, transaction_id, datetime(2026, 8, 26, 10, 0), "项目二", 500, "问诊"])
     output = BytesIO()
     workbook.save(output)
     return output.getvalue()
@@ -208,7 +213,7 @@ class ExcelImportTest(unittest.TestCase):
         self.assertEqual(second.skipped_transactions, 1)
         self.assertEqual(self.db.scalar(select(func.count(Order.id)).where(Order.external_transaction_id == f"ABC-ORD-{suffix}")), 1)
 
-        unknown = workbook_bytes(f"ABC-UNKNOWN-{suffix}", f"137{suffix}000", f"ABC-UNKNOWN-ORD-{suffix}")
+        unknown = workbook_bytes(f"ABC-UNKNOWN-{suffix}", f"137{suffix}000", f"ABC-UNKNOWN-ORD-{suffix}", name=f"未报备客户{suffix}")
         unknown_batch = preview_import(self.db, "unknown.xlsx", unknown, self.admin.id)
         self.assertEqual(unknown_batch.unmatched_customers, 1)
         confirm_import(self.db, unknown_batch, self.admin.id)
@@ -421,6 +426,54 @@ class ExcelImportTest(unittest.TestCase):
         self.assertEqual(summary.total_consumption, Decimal("300"))
         self.assertEqual(summary.effective_revenue, Decimal("300"))
         self.assertEqual(summary.consumption_count, 1)
+
+
+class ExcelBackgroundImportTest(unittest.TestCase):
+    def test_saved_upload_can_be_previewed_and_confirmed_by_worker(self):
+        suffix = uuid4().hex[:8]
+        external_id = f"ABC-QUEUED-{suffix}"
+        order_id = f"ABC-QUEUED-ORD-{suffix}"
+        content = workbook_bytes(external_id, "13600009923", order_id, name=f"队列测试{suffix}")
+        with engine.connect() as connection, connection.begin() as transaction:
+            with Session(connection, autoflush=False, join_transaction_mode="create_savepoint") as db:
+                admin = db.scalar(select(User).where(User.username == "admin01"))
+                upload = UploadFile(filename="queued.xlsx", file=BytesIO(content), size=len(content))
+                batch = preview_abc_excel(upload, db, admin)
+                self.assertEqual(batch["status"], "preview_pending")
+                batch_id = batch["id"]
+
+                archive = OssUploadResult("example", "queued.xlsx", batch["file_sha256"], len(content))
+                with patch("app.integrations.excel_import.worker.upload_excel_to_oss", return_value=archive):
+                    self.assertTrue(process_next_excel_import(db))
+                    db.rollback()
+                    queued = db.get(ExcelImportBatch, batch_id)
+                    self.assertEqual(queued.status, "preview_pending")
+                    self.assertEqual(queued.upload_content, content)
+                    self.assertTrue(process_next_excel_import(db))
+                    db.commit()
+                preview = get_import_batch(batch_id, db, admin)
+                self.assertEqual(preview["status"], "preview")
+                self.assertTrue(preview["oss_stored"])
+                self.assertIsNone(db.get(ExcelImportBatch, batch_id).upload_content)
+                self.assertIsNone(db.scalar(select(Order.id).where(Order.external_transaction_id == order_id)))
+
+                self.assertEqual(confirm_abc_excel(batch_id, Response(), db, admin)["status"], "confirm_pending")
+                self.assertEqual(confirm_abc_excel(batch_id, Response(), db, admin)["status"], "confirm_pending")
+                self.assertTrue(process_next_excel_import(db))
+                db.commit()
+                response = Response()
+                self.assertEqual(confirm_abc_excel(batch_id, response, db, admin)["new_transactions"], 1)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(db.scalar(select(func.count(Order.id)).where(Order.external_transaction_id == order_id)), 1)
+            transaction.rollback()
+
+    def test_row_limit_stops_before_parsing_excess_row(self):
+        content = workbook_bytes("P1", "13600009923", "O1")
+        with patch("app.integrations.excel_import.parser._parse_row") as parse_row:
+            parse_row.return_value = (None, None)
+            with self.assertRaisesRegex(ExcelParseError, "最多 1 行"):
+                parse_excel(content, "limit.xlsx", max_rows=1)
+            self.assertEqual(parse_row.call_count, 1)
 
 
 if __name__ == "__main__":

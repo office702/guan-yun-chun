@@ -1,5 +1,6 @@
 import time
 from pathlib import Path
+from threading import Event, Thread
 
 from alembic import command
 from alembic.config import Config
@@ -12,6 +13,7 @@ from .core.config import settings
 from .db.base import Base
 from .db.init_db import ensure_system_data
 from .db.session import SessionLocal, engine
+from .integrations.excel_import.worker import run_excel_import_worker
 
 app = FastAPI(title="企业客户资产经营平台 API", version="1.0.0", description="企业客户、消费、归属和经营分析 REST API")
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origin_list, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
@@ -44,6 +46,18 @@ def startup() -> None:
     # customers, orders, reports, or import records.
     with SessionLocal() as db:
         ensure_system_data(db)
+
+    app.state.excel_worker_stop = Event()
+    app.state.excel_worker = Thread(
+        target=run_excel_import_worker, args=(app.state.excel_worker_stop,), name="excel-import", daemon=True
+    )
+    app.state.excel_worker.start()
+
+
+@app.on_event("shutdown")
+def shutdown() -> None:
+    app.state.excel_worker_stop.set()
+    app.state.excel_worker.join(timeout=5)
 
 
 @app.get("/health", tags=["系统"])

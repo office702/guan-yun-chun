@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, LargeBinary, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from ..db.base_class import Base
@@ -47,7 +47,9 @@ class ExcelImportBatch(TimestampMixin, Base):
     uploaded_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="preview", nullable=False, index=True)
     sheet_names: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
-    preview_data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
+    preview_data: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict, deferred=True)
+    preview_summary: Mapped[dict | None] = mapped_column(JSON, deferred=True)
+    upload_content: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     total_rows: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     total_customers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     matched_customers: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

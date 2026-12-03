@@ -49,8 +49,8 @@ def _content_type_for(file_name: str) -> str:
     return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-def upload_excel_to_oss(content: bytes, file_name: str) -> OssUploadResult | None:
-    """Upload raw Excel bytes to Aliyun OSS immediately on user upload.
+def upload_excel_to_oss(content: bytes, file_name: str, *, uploaded_at: datetime | None = None) -> OssUploadResult | None:
+    """Archive raw Excel bytes in Aliyun OSS.
 
     Returns ``None`` when OSS credentials/bucket are not configured (for example
     in local offline development or unit tests).
@@ -64,7 +64,7 @@ def upload_excel_to_oss(content: bytes, file_name: str) -> OssUploadResult | Non
         raise OssStorageError("后端缺少 oss2 依赖，请重新构建后端镜像 (pip install oss2)") from exc
 
     sha256_hex = compute_sha256(content)
-    object_key = build_oss_object_key(file_name, sha256_hex)
+    object_key = build_oss_object_key(file_name, sha256_hex, now=uploaded_at)
     bucket_name = settings.oss_bucket_name.strip()
     try:
         auth = oss2.Auth(settings.aliyun_access_key_id.strip(), settings.aliyun_access_key.strip())

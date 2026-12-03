@@ -11,7 +11,7 @@ config = context.config
 # Escape '%' for ConfigParser interpolation safety when passwords contain URL-encoded characters.
 config.set_main_option("sqlalchemy.url", settings.resolved_database_url.replace("%", "%%"))
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

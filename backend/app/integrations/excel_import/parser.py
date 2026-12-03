@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterator
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from itertools import chain, islice
 from typing import Any
 
 import openpyxl
@@ -258,12 +261,7 @@ class NormalizedTransaction:
     total_from_line_amount: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        value = asdict(self)
-        value["charged_at"] = self.charged_at.isoformat()
-        value["total_amount"] = str(self.total_amount)
-        value["insurance_amount"] = str(self.insurance_amount) if self.insurance_amount is not None else None
-        value["self_pay_amount"] = str(self.self_pay_amount) if self.self_pay_amount is not None else None
-        return _json_value(value)
+        return _json_value(vars(self))
 
 
 @dataclass
@@ -285,8 +283,9 @@ class ParseResult:
         }
 
 
-def _read_xlsx(data: bytes) -> list[tuple[str, list[Any], list[list[Any]], int | None]]:
-    workbook = openpyxl.load_workbook(BytesIO(data), read_only=True, data_only=True)
+def _xlsx_rows(worksheet) -> Iterator[list[Any]]:
+    # Some ABC exports declare a range of A1:A5 while using columns through AO.
+    worksheet.reset_dimensions()
 
     def cell_value(cell: Any) -> Any:
         value = cell.value
@@ -296,36 +295,18 @@ def _read_xlsx(data: bytes) -> list[tuple[str, list[Any], list[list[Any]], int |
                 return f"{int(value):0{len(number_format)}d}"
         return value
 
-    result = []
-    for worksheet in workbook.worksheets:
-        # Some ABC exports declare an incorrect worksheet dimension (for
-        # example A1:A5 although cells exist through AO).  In read-only mode
-        # openpyxl trusts that dimension and silently drops the other fields.
-        # Re-scan the XML dimensions before iterating so the real columns are
-        # available to header matching.
-        reset_dimensions = getattr(worksheet, "reset_dimensions", None)
-        if callable(reset_dimensions):
-            reset_dimensions()
-        values = [[cell_value(cell) for cell in row] for row in worksheet.iter_rows(values_only=False)]
-        if values:
-            result.append((worksheet.title, list(values[0]), [list(row) for row in values[1:]], None))
-    return result
+    for row in worksheet.iter_rows():
+        yield [cell_value(cell) for cell in row]
 
 
-def _read_xls(data: bytes) -> list[tuple[str, list[Any], list[list[Any]], int | None]]:
-    workbook = xlrd.open_workbook(file_contents=data, on_demand=True)
-    result = []
-    for index in range(workbook.nsheets):
-        worksheet = workbook.sheet_by_index(index)
-        values = [worksheet.row_values(row_index) for row_index in range(worksheet.nrows)]
-        if values:
-            result.append((worksheet.name, list(values[0]), values[1:], workbook.datemode))
-    return result
+def _xls_rows(workbook, name: str) -> Iterator[list[Any]]:
+    worksheet = workbook.sheet_by_name(name)
+    for row_number in range(worksheet.nrows):
+        yield worksheet.row_values(row_number)
 
 
-def _header_and_rows(headers: list[Any], rows: list[list[Any]], require_transaction_fields: bool = True) -> tuple[list[Any], dict[str, int], list[list[Any]]] | None:
-    candidates = [headers, *rows[:8]]
-    for row_index, header_row in enumerate(candidates):
+def _find_header(rows: Iterator[list[Any]], require_transaction_fields: bool = True) -> tuple[list[Any], dict[str, int], int] | None:
+    for row_number, header_row in enumerate(islice(rows, 9), start=1):
         mapping: dict[str, int] = {}
         mapping_ranks: dict[str, int] = {}
         for index, value in enumerate(header_row):
@@ -340,10 +321,7 @@ def _header_and_rows(headers: list[Any], rows: list[list[Any]], require_transact
         has_identity_field = {"external_customer_id", "phone", "name", "external_transaction_id"} & mapping.keys()
         has_required_fields = (has_identity_field and has_transaction_fields) if require_transaction_fields else has_category_fields
         if len(mapping) >= 2 and has_required_fields:
-            # ``headers`` is row 0 and the remaining candidates are rows 1..8.
-            # The header row itself must not be parsed as a transaction.
-            remaining = rows if row_index == 0 else rows[row_index:]
-            return list(header_row), mapping, remaining
+            return header_row, mapping, row_number
     return None
 
 
@@ -352,14 +330,8 @@ def _cell(row: list[Any], mapping: dict[str, int], field_name: str) -> Any:
     return row[index] if index is not None and index < len(row) else None
 
 
-def _raw_row(headers: list[Any], row: list[Any]) -> dict[str, Any]:
-    raw: dict[str, Any] = {}
-    for index, value in enumerate(row):
-        if index >= len(headers):
-            continue
-        key = _text(headers[index]) or f"column_{index + 1}"
-        raw[key] = _json_value(value)
-    return raw
+def _raw_row(headers: list[str], row: list[Any]) -> dict[str, Any]:
+    return {key: _json_value(value) for key, value in zip(headers, row)}
 
 
 def _recognized_fields(headers: list[Any], mapping: dict[str, int]) -> list[dict[str, str]]:
@@ -395,7 +367,7 @@ def _visit_key(transaction: NormalizedTransaction) -> str:
     return "|".join((_patient_key(transaction), transaction.visit_no or "", transaction.charged_at.isoformat()))
 
 
-def _parse_row(sheet_name: str, headers: list[Any], row: list[Any], mapping: dict[str, int], datemode: int | None, is_detail: bool, category_lookup: dict[str, dict[str, str | None]]) -> tuple[NormalizedTransaction | None, str | None]:
+def _parse_row(sheet_name: str, headers: list[str], row: list[Any], mapping: dict[str, int], datemode: int | None, is_detail: bool, category_lookup: dict[str, dict[str, str | None]]) -> tuple[NormalizedTransaction | None, str | None]:
     name = _text(_cell(row, mapping, "name"))
     phone = _phone_text(_cell(row, mapping, "phone"))
     external_customer_id = _text(_cell(row, mapping, "external_customer_id"))
@@ -675,19 +647,34 @@ def _merge_rows(rows: list[NormalizedTransaction]) -> list[NormalizedTransaction
     return list(merged.values())
 
 
-def parse_excel(data: bytes, file_name: str) -> ParseResult:
+def parse_excel(data: bytes, file_name: str, max_rows: int | None = None) -> ParseResult:
     suffix = file_name.lower().rsplit(".", 1)[-1] if "." in file_name else ""
     if suffix not in {"xlsx", "xls"}:
         raise ExcelParseError("只支持 .xlsx 或 .xls 文件")
     if not data:
         raise ExcelParseError("上传文件为空")
     try:
-        sheets = _read_xlsx(data) if suffix == "xlsx" else _read_xls(data)
+        with ExitStack() as stack:
+            if suffix == "xlsx":
+                workbook = openpyxl.load_workbook(BytesIO(data), read_only=True, data_only=True, keep_links=False)
+                stack.callback(workbook.close)
+                datemode = None
+                sheets = [(sheet.title, _xlsx_rows(sheet)) for sheet in workbook.worksheets]
+            else:
+                workbook = xlrd.open_workbook(file_contents=data, on_demand=True)
+                stack.callback(workbook.release_resources)
+                datemode = workbook.datemode
+                sheets = [(name, _xls_rows(workbook, name)) for name in workbook.sheet_names()]
+            for _, rows in sheets:
+                stack.callback(rows.close)
+            return _parse_sheets(sheets, datemode, max_rows)
+    except ExcelParseError:
+        raise
     except Exception as exc:
         raise ExcelParseError(f"Excel 文件解析失败：{exc}") from exc
-    if not sheets:
-        raise ExcelParseError("Excel 不包含可读取的 Sheet")
 
+
+def _parse_sheets(sheets: list[tuple[str, Iterator[list[Any]]]], datemode: int | None, max_rows: int | None) -> ParseResult:
     category_lookup: dict[str, dict[str, str | None]] = {}
     parsed_rows: list[NormalizedTransaction] = []
     detail_rows: list[NormalizedTransaction] = []
@@ -695,7 +682,7 @@ def parse_excel(data: bytes, file_name: str) -> ParseResult:
     total_rows = 0
     recognized_transaction_sheet = False
     patient_keys: set[str] = set()
-    sheet_stats: list[dict[str, Any]] = []
+    stats_by_name: dict[str, dict[str, Any]] = {}
 
     def new_stat(sheet_name: str) -> dict[str, Any]:
         return {
@@ -706,8 +693,6 @@ def parse_excel(data: bytes, file_name: str) -> ParseResult:
             "error_rows": 0,
             "recognized_fields": [],
         }
-
-    stats_by_name = {sheet_name: new_stat(sheet_name) for sheet_name, *_ in sheets}
 
     def missing_fields(sheet_name: str, mapping: dict[str, int]) -> list[str]:
         identity = {"external_customer_id", "phone", "name"} & mapping.keys()
@@ -726,63 +711,63 @@ def parse_excel(data: bytes, file_name: str) -> ParseResult:
             or (field_name == "amount" and not ({"paid_amount", "total_amount"} & mapping.keys()))
             or (field_name not in {"identity", "amount"} and field_name not in mapping)
         ]
-    # Read category dictionaries first so a 分类 sheet can appear before or
-    # after 流水/明细 without changing the imported result.
-    for sheet_name, first_row, rows, _datemode in sheets:
-        stat = stats_by_name[sheet_name]
-        if not _is_category_sheet(sheet_name):
+    # Category dictionaries are needed even when 分类 appears after 流水/明细.
+    for sheet_name, rows in sorted(sheets, key=lambda sheet: not _is_category_sheet(sheet[0])):
+        first_row = next(rows, None)
+        if first_row is None:
             continue
-        header_info = _header_and_rows(first_row, rows, require_transaction_fields=False)
+        stat = stats_by_name[sheet_name] = new_stat(sheet_name)
+        category_sheet = _is_category_sheet(sheet_name)
+        data_rows = chain((first_row,), rows)
+        header_info = _find_header(data_rows, require_transaction_fields=not category_sheet)
         if not header_info:
-            errors.append({"sheet": sheet_name, "row": 1, "message": "未识别表头：分类表至少需要患者标识、收费时间、费用分类和实收"})
-            stat["error_rows"] += 1
-            continue
-        header_row, mapping, data_rows = header_info
-        stat["recognized"] = True
-        stat["recognized_fields"] = _recognized_fields(header_row, mapping)
-        stat["record_count"] = sum(1 for row in data_rows if any(_text(value) is not None for value in row))
-        stat["valid_record_count"] = stat["record_count"]
-        for row in data_rows:
-            key = _text(_cell(row, mapping, "item_code")) or _text(_cell(row, mapping, "item_name"))
-            if key:
-                category_lookup[key] = {field_name: _text(_cell(row, mapping, field_name)) for field_name in ("category_level_1", "category_level_2", "category_level_3")}
-            identity = _text(_cell(row, mapping, "external_customer_id")) or normalize_phone(_text(_cell(row, mapping, "phone"))) or _text(_cell(row, mapping, "name"))
-            if identity:
-                patient_keys.add(identity)
-
-    for sheet_name, first_row, rows, datemode in sheets:
-        stat = stats_by_name[sheet_name]
-        if _is_category_sheet(sheet_name):
-            continue
-        header_info = _header_and_rows(first_row, rows)
-        if not header_info:
-            if sheet_name in {"流水", "明细"}:
+            if category_sheet:
+                errors.append({"sheet": sheet_name, "row": 1, "message": "未识别表头：分类表至少需要患者标识、收费时间、费用分类和实收"})
+                stat["error_rows"] += 1
+            elif sheet_name in {"流水", "明细"}:
                 errors.append({"sheet": sheet_name, "row": 1, "message": "未识别表头：请确认使用真实 ABC 表头（流水需要收费时间、患者标识、实收、支付方式；明细需要收费时间、患者标识、一级分类、药品/项目名称）"})
                 stat["error_rows"] += 1
             continue
-        recognized_transaction_sheet = True
-        header_row, mapping, data_rows = header_info
+        header_row, mapping, header_number = header_info
         stat["recognized"] = True
         stat["recognized_fields"] = _recognized_fields(header_row, mapping)
+        if category_sheet:
+            for row in data_rows:
+                if any(_text(value) is not None for value in row):
+                    stat["record_count"] += 1
+                key = _text(_cell(row, mapping, "item_code")) or _text(_cell(row, mapping, "item_name"))
+                if key:
+                    category_lookup[key] = {field_name: _text(_cell(row, mapping, field_name)) for field_name in ("category_level_1", "category_level_2", "category_level_3")}
+                identity = _text(_cell(row, mapping, "external_customer_id")) or normalize_phone(_text(_cell(row, mapping, "phone"))) or _text(_cell(row, mapping, "name"))
+                if identity:
+                    patient_keys.add(identity)
+            stat["valid_record_count"] = stat["record_count"]
+            continue
+        recognized_transaction_sheet = True
         missing = missing_fields(sheet_name, mapping)
         if missing:
-            errors.append({"sheet": sheet_name, "row": 1, "message": f"缺少字段：{'、'.join(missing)}"})
+            errors.append({"sheet": sheet_name, "row": header_number, "message": f"缺少字段：{'、'.join(missing)}"})
             stat["error_rows"] += 1
         is_detail = _is_detail_sheet(sheet_name)
-        for row_number, row in enumerate(data_rows, start=2):
+        raw_headers = [_text(value) or f"column_{index}" for index, value in enumerate(header_row, start=1)]
+        for row_number, row in enumerate(data_rows, start=header_number + 1):
             if not any(_text(value) is not None for value in row):
                 continue
             stat["record_count"] += 1
             total_rows += 1
-            transaction, error = _parse_row(sheet_name, header_row, row, mapping, datemode, is_detail, category_lookup)
+            if max_rows is not None and total_rows > max_rows:
+                raise ExcelParseError(f"Excel 行数超过限制（最多 {max_rows} 行）")
+            transaction, error = _parse_row(sheet_name, raw_headers, row, mapping, datemode, is_detail, category_lookup)
             if error:
-                errors.append({"sheet": sheet_name, "row": row_number, "message": error, "raw_data": _raw_row(header_row, row)})
+                errors.append({"sheet": sheet_name, "row": row_number, "message": error, "raw_data": _raw_row(raw_headers, row)})
                 stat["error_rows"] += 1
             elif transaction:
                 (detail_rows if is_detail else parsed_rows).append(transaction)
                 stat["valid_record_count"] += 1
                 patient_keys.add(_patient_key(transaction))
 
+    if not stats_by_name:
+        raise ExcelParseError("Excel 不包含可读取的 Sheet")
     if not recognized_transaction_sheet:
         raise ExcelParseError("未找到可识别的‘流水’或‘明细’表，请检查 Sheet 名称和真实 ABC 表头")
 
@@ -821,4 +806,5 @@ def parse_excel(data: bytes, file_name: str) -> ParseResult:
             main.item_code = main.item_code or detail.item_code
     else:
         parsed_rows = detail_rows
-    return ParseResult([sheet[0] for sheet in sheets], parsed_rows, errors, total_rows, list(stats_by_name.values()), len(patient_keys))
+    sheet_names = [name for name, _ in sheets if name in stats_by_name]
+    return ParseResult(sheet_names, parsed_rows, errors, total_rows, [stats_by_name[name] for name in sheet_names], len(patient_keys))

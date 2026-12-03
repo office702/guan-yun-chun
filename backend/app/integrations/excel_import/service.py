@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -7,7 +9,7 @@ import hashlib
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, load_only, selectinload
 
 from ...models import Customer, CustomerPoolMatchHistory, Department, ExcelImportBatch, ExcelImportUnmatchedRecord, IntegrationLog, Order, OrderItem, Store
 from ...services.balance import rebuild_customer_balance, resolve_balance_operation, resolve_balance_payment_amount, resolve_is_refund, sync_order_balance
@@ -23,6 +25,54 @@ class CustomerMatch:
     reason: str
     match_type: str | None = None
     match_key: str | None = None
+
+
+class CustomerMatchIndex:
+    """Index the normalized fields once and refresh customers changed by this import."""
+
+    def __init__(self, db: Session, *, index_placeholders: bool = False):
+        self.index_placeholders = index_placeholders
+        self.by_key: dict[tuple[str, str], dict[int, Customer]] = defaultdict(dict)
+        self.keys_by_customer: dict[int, list[tuple[str, str]]] = {}
+        query = select(Customer).where(Customer.is_deleted.is_(False)).options(load_only(
+            Customer.external_customer_id,
+            Customer.name,
+            Customer.phone,
+            Customer.reported_by_id,
+            Customer.lead_status,
+            Customer.pool_match_status,
+            Customer.is_deleted,
+        ))
+        if index_placeholders:
+            query = query.add_columns(Customer.external_raw_data["external_customer_id"])
+            for customer, archived_id in db.execute(query):
+                self.refresh(customer, str(archived_id) if archived_id else None)
+        else:
+            for customer in db.scalars(query):
+                self.refresh(customer)
+
+    def refresh(self, customer: Customer, archived_id: str | None = None) -> None:
+        for key in self.keys_by_customer.pop(customer.id, []):
+            del self.by_key[key][customer.id]
+            if not self.by_key[key]:
+                del self.by_key[key]
+        fields = {"external": customer.external_customer_id}
+        placeholder = is_external_placeholder(customer)
+        if placeholder and self.index_placeholders:
+            fields.update({
+                "placeholder_external": customer.external_customer_id or archived_id,
+                "placeholder_phone": normalize_phone(customer.phone),
+                "placeholder_name": normalize_customer_name(customer.name),
+            })
+        elif not placeholder and customer.lead_status != "rejected":
+            fields.update(phone=normalize_phone(customer.phone), name=normalize_customer_name(customer.name))
+        keys = [(field, value) for field, value in fields.items() if value]
+        for key in keys:
+            self.by_key[key][customer.id] = customer
+        self.keys_by_customer[customer.id] = keys
+
+    def candidates(self, field: str, value: str | None) -> list[Customer]:
+        return list(self.by_key.get((field, value), {}).values()) if value else []
 
 
 def _decimal(value: Any, default: Decimal | None = None) -> Decimal | None:
@@ -113,19 +163,16 @@ def _external_placeholders(db: Session) -> list[Customer]:
     ).all()
 
 
-def _find_external_placeholder(db: Session, transaction: NormalizedTransaction) -> Customer | None:
-    placeholders = _external_placeholders(db)
+def _find_external_placeholder(customers: CustomerMatchIndex, transaction: NormalizedTransaction) -> Customer | None:
     external_id = transaction.external_customer_id
     if external_id:
-        external_matches = [item for item in placeholders if _placeholder_external_id(item) == external_id]
+        external_matches = customers.candidates("placeholder_external", external_id)
         if len(external_matches) == 1:
             return external_matches[0]
         if len(external_matches) > 1:
             return None
-    normalized_phone = normalize_phone(transaction.phone)
-    normalized_name = normalize_customer_name(transaction.name)
-    phone_matches = [item for item in placeholders if normalized_phone and normalize_phone(item.phone) == normalized_phone]
-    name_matches = [item for item in placeholders if normalized_name and normalize_customer_name(item.name) == normalized_name]
+    phone_matches = customers.candidates("placeholder_phone", normalize_phone(transaction.phone))
+    name_matches = customers.candidates("placeholder_name", normalize_customer_name(transaction.name))
     if len(phone_matches) > 1 or len(name_matches) > 1:
         return None
     phone_match = phone_matches[0] if phone_matches else None
@@ -154,8 +201,8 @@ def _name_only_unmatched_ids(db: Session, normalized_name: str | None) -> list[i
     return [record_id for record_id, name in rows if normalize_customer_name(name) == normalized_name]
 
 
-def _create_external_placeholder(db: Session, transaction: NormalizedTransaction) -> Customer:
-    existing = _find_external_placeholder(db, transaction)
+def _create_external_placeholder(db: Session, transaction: NormalizedTransaction, customers: CustomerMatchIndex) -> Customer:
+    existing = _find_external_placeholder(customers, transaction)
     if existing:
         return existing
     submission_id = f"abc-external-{transaction.transaction_fingerprint}"
@@ -194,20 +241,19 @@ def _create_external_placeholder(db: Session, transaction: NormalizedTransaction
     return customer
 
 
-def match_customer(db: Session, transaction: NormalizedTransaction) -> CustomerMatch:
+def match_customer(db: Session, transaction: NormalizedTransaction, customers: CustomerMatchIndex | None = None) -> CustomerMatch:
     """Match by external ID, then unique phone, then unique exact name."""
     normalized_phone = normalize_phone(transaction.phone)
     normalized_name = normalize_customer_name(transaction.name)
-    active_customers = db.scalars(
-        select(Customer).where(Customer.lead_status != "rejected", Customer.is_deleted.is_(False))
-    ).all() if normalized_phone or normalized_name else []
-    formal_customers = [customer for customer in active_customers if not is_external_placeholder(customer)]
-    phone_candidates = [customer for customer in formal_customers if normalized_phone and normalize_phone(customer.phone) == normalized_phone]
-    name_candidates = [customer for customer in formal_customers if normalized_name and normalize_customer_name(customer.name) == normalized_name]
+    if customers is None:
+        customers = CustomerMatchIndex(db)
+    phone_candidates = customers.candidates("phone", normalized_phone)
+    name_candidates = customers.candidates("name", normalized_name)
 
     if transaction.external_customer_id:
-        customer = db.scalar(select(Customer).where(Customer.external_customer_id == transaction.external_customer_id, Customer.is_deleted.is_(False)))
-        if customer:
+        external_candidates = customers.candidates("external", transaction.external_customer_id)
+        if external_candidates:
+            customer = external_candidates[0]
             if is_external_placeholder(customer):
                 return CustomerMatch("pending_external", customer, "已保存为待关联外部客户", "pending", "external_customer_id")
             if len(phone_candidates) > 1 or len(name_candidates) > 1 or any(candidate.id != customer.id for candidate in [*phone_candidates, *name_candidates]):
@@ -251,24 +297,48 @@ def _existing_order(db: Session, transaction: NormalizedTransaction) -> Order | 
     return db.scalar(select(Order).where(Order.transaction_fingerprint == transaction.transaction_fingerprint))
 
 
-def _preview_order_action(db: Session, transaction: NormalizedTransaction) -> str:
-    return "updated" if _existing_order(db, transaction) else "new"
+def _existing_order_keys(db: Session, transactions: Iterable[NormalizedTransaction]) -> tuple[set[str], set[str]]:
+    external_ids: set[str] = set()
+    fingerprints: set[str] = set()
+    for transaction in transactions:
+        if transaction.external_transaction_id:
+            external_ids.add(transaction.external_transaction_id)
+        fingerprints.add(transaction.transaction_fingerprint)
+    existing_ids: set[str] = set()
+    existing_fingerprints: set[str] = set()
+    for column, keys, output in (
+        (Order.external_transaction_id, external_ids, existing_ids),
+        (Order.external_order_id, external_ids, existing_ids),
+        (Order.transaction_fingerprint, fingerprints, existing_fingerprints),
+    ):
+        values = list(keys)
+        for start in range(0, len(values), 1000):
+            output.update(db.scalars(select(column).where(column.in_(values[start:start + 1000]))))
+    return existing_ids, existing_fingerprints
 
 
 def _evaluate(result: ParseResult, db: Session) -> tuple[list[dict[str, Any]], dict[str, int]]:
     evaluations: list[dict[str, Any]] = []
     identities: dict[str, str] = {}
     counts = {"matched_customers": 0, "unmatched_customers": 0, "conflict_customers": 0, "new_transactions": 0, "updated_transactions": 0}
-    for transaction in result.transactions:
-        match = match_customer(db, transaction)
+    customers = CustomerMatchIndex(db)
+    matches = [match_customer(db, transaction, customers) for transaction in result.transactions]
+    existing_ids, existing_fingerprints = _existing_order_keys(
+        db, (transaction for transaction, match in zip(result.transactions, matches) if match.status == "matched")
+    )
+    for transaction, match in zip(result.transactions, matches):
         identity = _identity_key(transaction)
         if identity not in identities:
             identities[identity] = match.status
             customer_count_key = "matched" if match.status == "matched" else "conflict" if match.status == "conflict" else "unmatched"
             counts[f"{customer_count_key}_customers"] += 1
-        action = _preview_order_action(db, transaction) if match.status == "matched" else "unmatched"
-        if action in {"new", "updated"}:
+        action = "unmatched"
+        if match.status == "matched":
+            existing = transaction.external_transaction_id in existing_ids or transaction.transaction_fingerprint in existing_fingerprints
+            action = "updated" if existing else "new"
             counts[f"{action}_transactions"] += 1
+        if len(evaluations) == 30:
+            continue
         evaluations.append({
             "transaction_fingerprint": transaction.transaction_fingerprint,
             "external_transaction_id": transaction.external_transaction_id,
@@ -315,15 +385,23 @@ def _batch_dict(batch: ExcelImportBatch) -> dict[str, Any]:
 def serialize_batch(batch: ExcelImportBatch, include_preview: bool = False) -> dict[str, Any]:
     value = _batch_dict(batch)
     if include_preview:
-        preview = batch.preview_data or {}
-        value["preview"] = {
-            "transactions": (preview.get("transactions") or [])[:30],
-            "evaluations": (preview.get("evaluations") or [])[:30],
-            "errors": (preview.get("errors") or [])[:100],
-            "sheet_stats": preview.get("sheet_stats") or [],
-            "patient_count": preview.get("patient_count") or 0,
-        }
+        value["preview"] = batch.preview_summary if batch.preview_summary is not None else _preview_summary(batch.preview_data or {})
     return value
+
+
+def _preview_summary(preview: dict[str, Any], *, compact: bool = False) -> dict[str, Any]:
+    transactions = (preview.get("transactions") or [])[:30]
+    errors = (preview.get("errors") or [])[:100]
+    if compact:
+        transactions = [{key: value for key, value in row.items() if key not in {"raw_data", "items"}} for row in transactions]
+        errors = [{key: value for key, value in row.items() if key != "raw_data"} for row in errors]
+    return {
+        "transactions": transactions,
+        "evaluations": (preview.get("evaluations") or [])[:30],
+        "errors": errors,
+        "sheet_stats": preview.get("sheet_stats") or [],
+        "patient_count": preview.get("patient_count") or 0,
+    }
 
 
 def serialize_unmatched(record: ExcelImportUnmatchedRecord) -> dict[str, Any]:
@@ -456,12 +534,6 @@ def preview_import(
     file_sha256: str | None = None,
     file_size_bytes: int | None = None,
 ) -> ExcelImportBatch:
-    result = parse_excel(data, file_name)
-    if result.total_rows > max_rows:
-        raise ValueError(f"Excel 行数超过限制（最多 {max_rows} 行）")
-    evaluations, counts = _evaluate(result, db)
-    preview_data = result.preview_data
-    preview_data["evaluations"] = evaluations
     batch = ExcelImportBatch(
         file_name=file_name,
         oss_bucket=oss_bucket,
@@ -469,22 +541,31 @@ def preview_import(
         file_sha256=file_sha256 or hashlib.sha256(data).hexdigest(),
         file_size_bytes=file_size_bytes if file_size_bytes is not None else len(data),
         uploaded_by_id=uploaded_by_id,
-        status="preview",
-        sheet_names=result.sheet_names,
-        preview_data=preview_data,
-        total_rows=result.total_rows,
-        total_customers=counts["matched_customers"] + counts["unmatched_customers"] + counts["conflict_customers"],
-        matched_customers=counts["matched_customers"],
-        unmatched_customers=counts["unmatched_customers"],
-        conflict_customers=counts["conflict_customers"],
-        new_transactions=counts["new_transactions"],
-        updated_transactions=counts["updated_transactions"],
-        error_rows=len(result.errors),
-        error_message="；".join(error["message"] for error in result.errors[:5]) or None,
     )
     db.add(batch)
-    db.flush()
+    prepare_preview(db, batch, data, max_rows)
     return batch
+
+
+def prepare_preview(db: Session, batch: ExcelImportBatch, data: bytes, max_rows: int) -> None:
+    result = parse_excel(data, batch.file_name, max_rows)
+    evaluations, counts = _evaluate(result, db)
+    preview_data = result.preview_data
+    preview_data["evaluations"] = evaluations
+    batch.status = "preview"
+    batch.sheet_names = result.sheet_names
+    batch.preview_data = preview_data
+    batch.preview_summary = _preview_summary(preview_data, compact=True)
+    batch.total_rows = result.total_rows
+    batch.total_customers = counts["matched_customers"] + counts["unmatched_customers"] + counts["conflict_customers"]
+    batch.matched_customers = counts["matched_customers"]
+    batch.unmatched_customers = counts["unmatched_customers"]
+    batch.conflict_customers = counts["conflict_customers"]
+    batch.new_transactions = counts["new_transactions"]
+    batch.updated_transactions = counts["updated_transactions"]
+    batch.error_rows = len(result.errors)
+    batch.error_message = "；".join(error["message"] for error in result.errors[:5]) or None
+    db.flush()
 
 
 def _get_store(db: Session, name: str | None) -> Store | None:
@@ -716,7 +797,7 @@ def upsert_transaction(db: Session, batch: ExcelImportBatch, customer: Customer,
     return "updated"
 
 
-def _update_customer_snapshot(db: Session, customer: Customer, transaction: NormalizedTransaction, batch: ExcelImportBatch, *, mark_matched: bool = True) -> None:
+def _update_customer_snapshot(db: Session, customer: Customer, transaction: NormalizedTransaction, batch: ExcelImportBatch, *, mark_matched: bool = True, defer_totals: bool = False) -> None:
     # These are external facts; internal ownership, source, tags and status are untouched.
     if transaction.external_customer_id and not customer.external_customer_id:
         external_id_in_use = db.scalar(select(Customer.id).where(Customer.external_customer_id == transaction.external_customer_id, Customer.id != customer.id, Customer.is_deleted.is_(False)))
@@ -728,11 +809,23 @@ def _update_customer_snapshot(db: Session, customer: Customer, transaction: Norm
     if normalized_phone:
         customer.phone = normalized_phone
     customer.pool_match_status = "matched" if mark_matched else "pending"
-    # ``upsert_transaction`` adds imported OrderItem rows after the order's
-    # initial flush.  Flush them before the correlated aggregate below so the
-    # customer snapshot includes the current project's value in this same
-    # transaction, including zero-paid/deduction-only items.
-    db.flush()
+    customer.external_synced_at = datetime.now().replace(microsecond=0)
+    previous_raw_data = customer.external_raw_data or {}
+    customer.external_raw_data = {
+        "source": "abc_excel",
+        "external_customer_id": transaction.external_customer_id or customer.external_customer_id or previous_raw_data.get("external_customer_id"),
+        "pending_external": not mark_matched,
+        "last_import_batch_id": batch.id,
+        "last_import_file": batch.file_name,
+        "last_import_at": customer.external_synced_at.isoformat(),
+        "previous_raw_data": previous_raw_data.get("previous_raw_data", {}) if previous_raw_data.get("last_import_batch_id") == batch.id else previous_raw_data,
+    }
+    if not defer_totals:
+        db.flush()
+        _refresh_customer_totals(db, customer)
+
+
+def _refresh_customer_totals(db: Session, customer: Customer) -> None:
     summary = db.execute(
         select(
             func.coalesce(func.sum(consumption_value_expression()), 0),
@@ -743,17 +836,6 @@ def _update_customer_snapshot(db: Session, customer: Customer, transaction: Norm
     customer.external_total_spend = summary[0] or Decimal("0")
     customer.external_order_count = order_count
     customer.external_last_spend_at = summary[1]
-    customer.external_synced_at = datetime.now().replace(microsecond=0)
-    previous_raw_data = customer.external_raw_data or {}
-    customer.external_raw_data = {
-        "source": "abc_excel",
-        "external_customer_id": transaction.external_customer_id or customer.external_customer_id or previous_raw_data.get("external_customer_id"),
-        "pending_external": not mark_matched,
-        "last_import_batch_id": batch.id,
-        "last_import_file": batch.file_name,
-        "last_import_at": customer.external_synced_at.isoformat(),
-        "previous_raw_data": previous_raw_data,
-    }
     if summary[1] and (customer.last_visit_at is None or summary[1] > customer.last_visit_at):
         customer.last_visit_at = summary[1]
 
@@ -1067,16 +1149,19 @@ def _add_excel_match_history(db: Session, customer: Customer, transaction: Norma
 
 
 def confirm_import(db: Session, batch: ExcelImportBatch, confirmed_by_id: int) -> ExcelImportBatch:
-    if batch.status != "preview":
+    if batch.status not in {"preview", "confirm_pending"}:
         raise ValueError("该 Excel 批次已经确认或处理过")
-    transactions = [_transaction_from_dict(item) for item in (batch.preview_data or {}).get("transactions", [])]
-    counts = {"matched_customers": 0, "unmatched_customers": 0, "conflict_customers": 0, "new_transactions": 0, "updated_transactions": 0, "skipped_transactions": 0, "error_rows": len((batch.preview_data or {}).get("errors", []))}
+    preview = batch.preview_data or {}
+    counts = {"matched_customers": 0, "unmatched_customers": 0, "conflict_customers": 0, "new_transactions": 0, "updated_transactions": 0, "skipped_transactions": 0, "error_rows": len(preview.get("errors", []))}
+    customers = CustomerMatchIndex(db, index_placeholders=True)
+    updated_customers: dict[int, Customer] = {}
     identities: set[str] = set()
     successful = 0
     errors: list[str] = []
     payment_mismatch = False
-    for transaction in transactions:
-        match = match_customer(db, transaction)
+    for item in preview.get("transactions", []):
+        transaction = _transaction_from_dict(item)
+        match = match_customer(db, transaction, customers)
         identity = _identity_key(transaction)
         if identity not in identities:
             identities.add(identity)
@@ -1087,17 +1172,18 @@ def confirm_import(db: Session, batch: ExcelImportBatch, confirmed_by_id: int) -
             # Keep the external customer and its order facts in a pending
             # placeholder so a later salesperson lead can link history by
             # phone. The unmatched record remains the admin audit surface.
-            pending_customer = match.customer if match.status == "pending_external" else _create_external_placeholder(db, transaction)
             try:
                 with db.begin_nested():
-                    _add_unmatched(db, batch, transaction, match, pending_customer.id if pending_customer else None)
-                    if pending_customer:
-                        action = upsert_transaction(db, batch, pending_customer, transaction)
-                        _update_customer_snapshot(db, pending_customer, transaction, batch, mark_matched=False)
-                        _add_mismatch_log(db, batch, transaction)
-                        payment_mismatch = payment_mismatch or transaction.payment_split_status == "mismatch"
-                        counts[f"{action}_transactions"] += 1
-                        successful += 1
+                    pending_customer = match.customer or _create_external_placeholder(db, transaction, customers)
+                    _add_unmatched(db, batch, transaction, match, pending_customer.id)
+                    action = upsert_transaction(db, batch, pending_customer, transaction)
+                    _update_customer_snapshot(db, pending_customer, transaction, batch, mark_matched=False, defer_totals=True)
+                    _add_mismatch_log(db, batch, transaction)
+                customers.refresh(pending_customer, _placeholder_external_id(pending_customer))
+                updated_customers[pending_customer.id] = pending_customer
+                payment_mismatch = payment_mismatch or transaction.payment_split_status == "mismatch"
+                counts[f"{action}_transactions"] += 1
+                successful += 1
             except Exception as exc:
                 counts["error_rows"] += 1
                 errors.append(str(exc))
@@ -1106,15 +1192,19 @@ def confirm_import(db: Session, batch: ExcelImportBatch, confirmed_by_id: int) -
             with db.begin_nested():
                 action = upsert_transaction(db, batch, match.customer, transaction)
                 _add_excel_match_history(db, match.customer, transaction, match)
-                _update_customer_snapshot(db, match.customer, transaction, batch)
+                _update_customer_snapshot(db, match.customer, transaction, batch, defer_totals=True)
                 _resolve_unmatched_records_for_match(db, match.customer, transaction)
                 _add_mismatch_log(db, batch, transaction)
-                payment_mismatch = payment_mismatch or transaction.payment_split_status == "mismatch"
+            customers.refresh(match.customer)
+            updated_customers[match.customer.id] = match.customer
+            payment_mismatch = payment_mismatch or transaction.payment_split_status == "mismatch"
             counts[f"{action}_transactions"] += 1
             successful += 1
         except Exception as exc:
             counts["error_rows"] += 1
             errors.append(str(exc))
+    for customer in updated_customers.values():
+        _refresh_customer_totals(db, customer)
     batch.matched_customers = counts["matched_customers"]
     batch.unmatched_customers = counts["unmatched_customers"]
     batch.conflict_customers = counts["conflict_customers"]
@@ -1125,7 +1215,7 @@ def confirm_import(db: Session, batch: ExcelImportBatch, confirmed_by_id: int) -
     messages = errors[:10]
     if payment_mismatch:
         messages.append("存在 payment_amount_mismatch：医保/自费金额与总金额超过 0.01 元误差")
-    batch.error_message = "；".join(messages) or batch.error_message
+    batch.error_message = "；".join(messages or [error["message"] for error in preview.get("errors", [])[:5]]) or None
     batch.confirmed_by_id = confirmed_by_id
     batch.confirmed_at = datetime.now().replace(microsecond=0)
     batch.status = "success" if not errors and not payment_mismatch and not counts["unmatched_customers"] and not counts["conflict_customers"] and not counts["error_rows"] else ("partial" if successful or counts["unmatched_customers"] or counts["conflict_customers"] else "failed")

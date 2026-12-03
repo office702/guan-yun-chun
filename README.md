@@ -270,7 +270,7 @@ docker compose up --build
 - **客户资产管理**：`GET /api/customers`、`GET /api/customers/meta`、`GET /api/customers/owner-summary`、`GET /api/customers/{customer_id}`、`POST /api/customers/{customer_id}/reassign`、`PATCH /api/customers/{customer_id}/assignment`、`POST /api/customers/bulk-assignment`、`POST /api/customers/{customer_id}/void`（客户作废）、`GET /api/customers/assignment-history`
 - **客户标签与账号**：`PUT /api/customers/{customer_id}/tags`、`GET / POST / PATCH / DELETE /api/tags`、`GET /api/users`、`PATCH /api/users/{user_id}/status`
 - **消费与订单导出**：`GET /api/orders`、`GET /api/orders/customer-summary`、`GET /api/orders/export`（CSV 导出）
-- **ABC Excel 导入与原表归档**：`POST /api/excel-imports/abc/preview`（上传即归档至阿里云 OSS）、`POST /api/excel-imports/abc/{batch_id}/confirm`、`GET /api/excel-imports/abc/history`、`GET /api/excel-imports/abc/{batch_id}/download`（获取原文件签名下载链接）、`GET /api/excel-imports/abc/unmatched`、`POST /api/excel-imports/abc/unmatched/{record_id}/bind`、`POST /api/excel-imports/abc/unmatched/{record_id}/ignore`
+- **ABC Excel 导入与原表归档**通过 `POST /api/excel-imports/abc/preview` 上传并提交预览，通过 `POST /api/excel-imports/abc/{batch_id}/confirm` 提交确认导入。两个接口以 HTTP 202 返回已受理批次。轮询 `GET /api/excel-imports/abc/{batch_id}`。预览从 `preview_pending` 进入 `preview` 后即可确认。确认从 `confirm_pending` 进入 `success`、`partial` 或 `failed`，如果回到 `preview` 可以重试。预览响应提供抽样摘要，完整数据用于后台确认。其他接口包括 `GET /api/excel-imports/abc/history`、`GET /api/excel-imports/abc/{batch_id}/download`（获取原文件签名下载链接）、`GET /api/excel-imports/abc/unmatched`、`POST /api/excel-imports/abc/unmatched/{record_id}/bind`、`POST /api/excel-imports/abc/unmatched/{record_id}/ignore`。
 - **只读 AI 经营助手**：`POST /api/agents/business-analysis/query`（管理员）
 
 ---
