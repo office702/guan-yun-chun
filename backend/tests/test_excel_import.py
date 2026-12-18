@@ -277,9 +277,12 @@ class ExcelImportTest(unittest.TestCase):
         self.assertGreaterEqual(page["summary"]["customers"], 1)
         summary = page["items"][0]
         self.assertNotIn("transactions", summary)
-        for field in ("id", "customer_key", "transaction_count", "total_amount", "latest_charged_at", "status"):
+        for field in ("customer_key", "transaction_count", "total_amount", "latest_charged_at", "status"):
             self.assertEqual(summary[field], full[0][field], field)
         self.assertEqual(sorted(summary["record_ids"]), sorted(full[0]["record_ids"]))
+        # Rows from one import share created_at, so any row of the group may represent it;
+        # bind/ignore act on the whole group either way.
+        self.assertIn(summary["id"], summary["record_ids"])
 
         detail = unmatched_customer_transactions(record_id=summary["record_ids"][-1], db=self.db, operator=self.admin)
         self.assertEqual(detail["transaction_count"], 3)
