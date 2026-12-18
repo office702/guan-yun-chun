@@ -11,6 +11,8 @@ from ...integrations.excel_import.service import (
     ignore_unmatched_group,
     serialize_batch,
     serialize_unmatched_groups,
+    summarize_unmatched_groups,
+    unmatched_group_transactions,
 )
 from ...integrations.excel_import.worker import CONFIRM_PENDING, PENDING_STATUSES, PREVIEW_PENDING
 from ...integrations.oss import (
@@ -117,6 +119,47 @@ def unmatched_records(
         query = query.where(ExcelImportUnmatchedRecord.batch_id == batch_id)
     records = db.scalars(query.limit(2000)).all()
     return serialize_unmatched_groups(records)
+
+
+def _pending_unmatched_conditions(status: str | None = None) -> list:
+    """Open queue rows that do not already point at a formal customer."""
+    return [
+        ExcelImportUnmatchedRecord.status == status if status else ExcelImportUnmatchedRecord.status.in_(["pending", "conflict"]),
+        or_(
+            ExcelImportUnmatchedRecord.customer_id.is_(None),
+            ~ExcelImportUnmatchedRecord.customer_id.in_(select(Customer.id).where(formal_customer_condition())),
+        ),
+    ]
+
+
+@router.get("/abc/unmatched/customers")
+def unmatched_customer_page(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    search: str | None = Query(None, max_length=100),
+    status: str | None = Query(None, pattern="^(pending|conflict)$"),
+    db: Session = Depends(get_db),
+    operator: User = Depends(require_admin),
+):
+    """Paged customer-level summaries of the whole pending queue; transactions load per customer."""
+    groups = summarize_unmatched_groups(db, _pending_unmatched_conditions(status))
+    summary = {"customers": len(groups), "transactions": sum(group["transaction_count"] for group in groups)}
+    needle = (search or "").strip().casefold()
+    if needle:
+        groups = [
+            group for group in groups
+            if any(needle in str(group.get(field) or "").casefold() for field in ("name", "phone", "external_customer_id"))
+        ]
+    start = (page - 1) * page_size
+    return {"items": groups[start:start + page_size], "total": len(groups), "page": page, "page_size": page_size, "summary": summary}
+
+
+@router.get("/abc/unmatched/customers/{record_id}/transactions")
+def unmatched_customer_transactions(record_id: int, db: Session = Depends(get_db), operator: User = Depends(require_admin)):
+    group = unmatched_group_transactions(db, _pending_unmatched_conditions(), record_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="待匹配记录不存在或已处理")
+    return group
 
 
 @router.post("/abc/unmatched/{record_id}/bind")

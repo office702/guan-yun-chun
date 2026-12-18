@@ -17,7 +17,7 @@ from openpyxl import Workbook
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.endpoints.excel_imports import confirm_abc_excel, get_import_batch, preview_abc_excel, unmatched_records
+from app.api.endpoints.excel_imports import confirm_abc_excel, get_import_batch, preview_abc_excel, unmatched_customer_page, unmatched_customer_transactions, unmatched_records
 from app.db.session import SessionLocal, engine
 from app.integrations.excel_import.parser import ExcelParseError, parse_excel
 from app.integrations.excel_import.service import confirm_import, link_pending_external_customer, preview_import
@@ -263,6 +263,30 @@ class ExcelImportTest(unittest.TestCase):
             ),
             3,
         )
+
+    def test_paged_unmatched_summaries_match_full_groups_and_load_transactions_per_customer(self):
+        suffix = uuid4().hex[:8]
+        external_id = f"ABC-PAGED-{suffix}"
+        batch = preview_import(self.db, "paged.xlsx", balance_transaction_workbook(external_id, f"136{suffix}000"), self.admin.id)
+        confirm_import(self.db, batch, self.admin.id)
+        self.db.flush()
+
+        full = [item for item in unmatched_records(status=None, batch_id=None, db=self.db, operator=self.admin) if item["external_customer_id"] == external_id]
+        page = unmatched_customer_page(page=1, page_size=50, search=external_id, status=None, db=self.db, operator=self.admin)
+        self.assertEqual(page["total"], 1)
+        self.assertGreaterEqual(page["summary"]["customers"], 1)
+        summary = page["items"][0]
+        self.assertNotIn("transactions", summary)
+        for field in ("id", "customer_key", "transaction_count", "total_amount", "latest_charged_at", "status"):
+            self.assertEqual(summary[field], full[0][field], field)
+        self.assertEqual(sorted(summary["record_ids"]), sorted(full[0]["record_ids"]))
+
+        detail = unmatched_customer_transactions(record_id=summary["record_ids"][-1], db=self.db, operator=self.admin)
+        self.assertEqual(detail["transaction_count"], 3)
+        self.assertEqual({item["id"] for item in detail["transactions"]}, set(summary["record_ids"]))
+
+        empty = unmatched_customer_page(page=2, page_size=50, search=external_id, status=None, db=self.db, operator=self.admin)
+        self.assertEqual(empty["items"], [])
 
     def test_bound_customer_appends_new_transaction_without_reimporting_old_one(self):
         suffix = uuid4().hex[:8]

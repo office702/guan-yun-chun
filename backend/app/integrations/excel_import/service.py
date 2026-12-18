@@ -522,6 +522,91 @@ def serialize_unmatched_groups(records: list[ExcelImportUnmatchedRecord]) -> lis
     return result
 
 
+def _json_text(*path: str):
+    """``raw_data.normalized.<path>`` with a fallback to ``raw_data.<path>``, as text."""
+    normalized = ExcelImportUnmatchedRecord.raw_data["normalized"]
+    for key in path:
+        normalized = normalized[key]
+    flat = ExcelImportUnmatchedRecord.raw_data
+    for key in path:
+        flat = flat[key]
+    return func.coalesce(normalized.as_string(), flat.as_string())
+
+
+def _lightweight_unmatched_rows(db: Session, conditions: list) -> list[tuple[ExcelImportUnmatchedRecord, str | None, str | None]]:
+    """Pending rows without the large ``raw_data`` payload, newest first."""
+    query = (
+        select(ExcelImportUnmatchedRecord, _json_text("charged_at"), _json_text("total_amount"))
+        .options(load_only(
+            ExcelImportUnmatchedRecord.id,
+            ExcelImportUnmatchedRecord.batch_id,
+            ExcelImportUnmatchedRecord.external_customer_id,
+            ExcelImportUnmatchedRecord.name,
+            ExcelImportUnmatchedRecord.phone,
+            ExcelImportUnmatchedRecord.transaction_fingerprint,
+            ExcelImportUnmatchedRecord.status,
+            ExcelImportUnmatchedRecord.created_at,
+        ))
+        .where(*conditions)
+        .order_by(ExcelImportUnmatchedRecord.created_at.desc(), ExcelImportUnmatchedRecord.id.desc())
+    )
+    return [(record, charged_at, total_amount) for record, charged_at, total_amount in db.execute(query).all()]
+
+
+def summarize_unmatched_groups(db: Session, conditions: list) -> list[dict[str, Any]]:
+    """One summary per ABC customer, same grouping as ``serialize_unmatched_groups``, without transactions."""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    seen_transactions: set[tuple[tuple[str, str], str]] = set()
+    for record, charged_at, total_amount in _lightweight_unmatched_rows(db, conditions):
+        key = _unmatched_group_key(record)
+        transaction_key = (key, record.transaction_fingerprint)
+        if transaction_key in seen_transactions:
+            continue
+        seen_transactions.add(transaction_key)
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "id": record.id,
+                "customer_key": f"{key[0]}:{key[1]}",
+                "external_customer_id": record.external_customer_id,
+                "name": record.name,
+                "phone": record.phone,
+                "status": record.status,
+                "match_status": "conflict" if record.status == "conflict" else "unmatched",
+                "transaction_count": 0,
+                "total_amount": Decimal("0"),
+                "latest_charged_at": None,
+                "record_ids": [],
+            }
+            groups[key] = group
+        group["transaction_count"] += 1
+        group["total_amount"] += _amount_from_serialized(total_amount)
+        if charged_at and (not group["latest_charged_at"] or str(charged_at) > str(group["latest_charged_at"])):
+            group["latest_charged_at"] = charged_at
+        group["record_ids"].append(record.id)
+        if record.status == "conflict":
+            group["status"] = "conflict"
+            group["match_status"] = "conflict"
+    for group in groups.values():
+        group["total_amount"] = _amount_text(group["total_amount"])
+    return list(groups.values())
+
+
+def unmatched_group_transactions(db: Session, conditions: list, record_id: int) -> dict[str, Any] | None:
+    """Full transactions of the pending group that contains ``record_id``."""
+    target = next((group for group in summarize_unmatched_groups(db, conditions) if record_id in group["record_ids"]), None)
+    if target is None:
+        return None
+    records = db.scalars(
+        select(ExcelImportUnmatchedRecord)
+        .options(selectinload(ExcelImportUnmatchedRecord.batch))
+        .where(ExcelImportUnmatchedRecord.id.in_(target["record_ids"]))
+        .order_by(ExcelImportUnmatchedRecord.created_at.desc(), ExcelImportUnmatchedRecord.id.desc())
+    ).all()
+    groups = serialize_unmatched_groups(list(records))
+    return groups[0] if groups else None
+
+
 def preview_import(
     db: Session,
     file_name: str,
