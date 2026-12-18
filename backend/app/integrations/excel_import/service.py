@@ -522,21 +522,24 @@ def serialize_unmatched_groups(records: list[ExcelImportUnmatchedRecord]) -> lis
     return result
 
 
-def _json_text(*path: str):
-    """``raw_data.normalized.<path>`` with a fallback to ``raw_data.<path>``, as text."""
-    normalized = ExcelImportUnmatchedRecord.raw_data["normalized"]
-    for key in path:
-        normalized = normalized[key]
-    flat = ExcelImportUnmatchedRecord.raw_data
-    for key in path:
-        flat = flat[key]
-    return func.coalesce(normalized.as_string(), flat.as_string())
+def _summary_text(value: Any) -> str | None:
+    return None if value is None else str(value)[:64]
+
+
+def _summary_value(column, key: str):
+    """The stored summary column; only rows without it fall back to parsing raw_data (COALESCE is lazy)."""
+    raw = ExcelImportUnmatchedRecord.raw_data
+    return func.coalesce(column, raw["normalized"][key].as_string(), raw[key].as_string())
 
 
 def _lightweight_unmatched_rows(db: Session, conditions: list) -> list[tuple[ExcelImportUnmatchedRecord, str | None, str | None]]:
     """Pending rows without the large ``raw_data`` payload, newest first."""
     query = (
-        select(ExcelImportUnmatchedRecord, _json_text("charged_at"), _json_text("total_amount"))
+        select(
+            ExcelImportUnmatchedRecord,
+            _summary_value(ExcelImportUnmatchedRecord.summary_charged_at, "charged_at"),
+            _summary_value(ExcelImportUnmatchedRecord.summary_total_amount, "total_amount"),
+        )
         .options(load_only(
             ExcelImportUnmatchedRecord.id,
             ExcelImportUnmatchedRecord.batch_id,
@@ -1071,13 +1074,16 @@ def _add_unmatched(db: Session, batch: ExcelImportBatch, transaction: Normalized
     ).order_by(ExcelImportUnmatchedRecord.id).limit(1))
     if existing:
         return
+    normalized = transaction.to_dict()
     db.add(ExcelImportUnmatchedRecord(
         batch_id=batch.id,
         external_customer_id=transaction.external_customer_id,
         name=transaction.name,
         phone=normalize_phone(transaction.phone),
         transaction_fingerprint=transaction.transaction_fingerprint,
-        raw_data={"normalized": transaction.to_dict(), "match_reason": match.reason, "match_status": match.status},
+        raw_data={"normalized": normalized, "match_reason": match.reason, "match_status": match.status},
+        summary_charged_at=_summary_text(normalized.get("charged_at")),
+        summary_total_amount=_summary_text(normalized.get("total_amount")),
         status="conflict" if match.status == "conflict" else "pending",
         customer_id=customer_id,
         resolution_note=match.reason,

@@ -77,6 +77,9 @@ class ExcelImportUnmatchedRecord(TimestampMixin, Base):
     phone: Mapped[str | None] = mapped_column(String(30), index=True)
     transaction_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     raw_data: Mapped[dict] = mapped_column(JSON, nullable=False)
+    # Copies of raw_data's charged_at/total_amount so the queue list never has to parse raw_data.
+    summary_charged_at: Mapped[str | None] = mapped_column(String(64))
+    summary_total_amount: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
     customer_id: Mapped[int | None] = mapped_column(ForeignKey("customers.id"), index=True)
     resolved_by_id: Mapped[int | None] = mapped_column("resolved_by", ForeignKey("users.id"), index=True)
